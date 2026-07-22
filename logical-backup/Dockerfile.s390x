@@ -1,28 +1,23 @@
-# s390x leg of the logical-backup image, built from v1.15.1 source (dump.sh).
+# s390x leg of logical-backup, built from v1.15.1 source, kept as close to the
+# upstream amd64/arm64 recipe as s390x allows. Built natively on s390x hardware.
 #
-# The upstream amd64/arm64 recipe (ubuntu:22.04 + PGDG apt + Azure CLI) cannot be
-# reproduced on s390x:
-#   * PGDG publishes no s390x packages for any suite, so postgresql-client-13..17
-#     are unavailable from apt.postgresql.org.
-#   * Azure CLI has no s390x apt package (packages.microsoft.com 404s for s390x).
-#   * cryptography has no s390x wheel on PyPI and needs a Rust toolchain to build.
-#
-# So this leg diverges deliberately: Debian 13 (trixie) base, which ships a native
-# s390x postgresql-client-17 (one distro base == one pg major; trixie == 17). aws
-# and the crypto stack come from Debian's prebuilt s390x apt packages; only gsutil
-# (pure Python) is pulled from PyPI and reuses the apt-provided cryptography. Azure
-# CLI is omitted -- the default backup provider is s3 and gsutil covers gcs; `az`
-# is only invoked when LOGICAL_BACKUP_PROVIDER=az.
-#
-# Runtime: set PG_VERSION=17 so dump.sh finds pg_dumpall at /usr/lib/postgresql/17/bin.
-# amd64/arm64 come from the upstream release unchanged, folded in via CI.
-ARG BASE_IMAGE=debian:13
+# Only two forced deviations from the upstream Dockerfile:
+#   1. PGDG has no s390x packages in the live suites; the s390x builds live in the
+#      archive, so the pgdg apt source points at apt-archive.postgresql.org and the
+#      "<codename>-pgdg-archive" suite. Same signing key, same postgresql-client-13..17.
+#   2. Azure CLI ships no s390x apt package (packages.microsoft.com 404s for s390x),
+#      so it is installed from PyPI (pip) instead of the aka.ms deb script. cryptography
+#      has no s390x wheel, so a Rust toolchain + OpenSSL headers are added to build it.
+# Everything else (ubuntu:22.04 base, apt-utils/pigz/jq/..., awscli + gsutil via pip,
+# full postgresql-client-13..17 set) matches upstream.
+ARG BASE_IMAGE=ubuntu:22.04
 FROM ${BASE_IMAGE}
 LABEL maintainer="Team ACID @ Zalando <team-acid@zalando.de>"
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update \
+RUN apt-get update     \
     && apt-get install --no-install-recommends -y \
+        apt-utils \
         ca-certificates \
         lsb-release \
         pigz \
@@ -31,12 +26,30 @@ RUN apt-get update \
         curl \
         jq \
         gnupg \
-        awscli \
-        python3-cryptography \
-        python3-openssl \
-        python3-crcmod \
-        postgresql-client-17 \
-    && pip3 install --no-cache-dir --break-system-packages gsutil \
+        gcc \
+        make \
+        python3-dev \
+        libffi-dev \
+        libssl-dev \
+        pkg-config \
+        rustc \
+        cargo \
+    && pip3 install --upgrade pip \
+    && pip3 install --no-cache-dir awscli --upgrade \
+    && pip3 install --no-cache-dir gsutil --upgrade \
+    && pip3 install --no-cache-dir azure-cli --upgrade \
+    && echo "deb https://apt-archive.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg-archive main" > /etc/apt/sources.list.d/pgdg.list \
+    && cat /etc/apt/sources.list.d/pgdg.list \
+    && curl --silent https://www.postgresql.org/media/keys/ACCC4CF8.asc | apt-key add - \
+    && apt-get update \
+    && apt-get install --no-install-recommends -y  \
+        postgresql-client-17  \
+        postgresql-client-16  \
+        postgresql-client-15  \
+        postgresql-client-14  \
+        postgresql-client-13  \
+    && apt-get remove -y rustc cargo pkg-config python3-dev \
+    && apt-get autoremove -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
