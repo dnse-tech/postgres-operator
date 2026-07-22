@@ -1,0 +1,47 @@
+# s390x leg of the logical-backup image, built from v1.15.1 source (dump.sh).
+#
+# The upstream amd64/arm64 recipe (ubuntu:22.04 + PGDG apt + Azure CLI) cannot be
+# reproduced on s390x:
+#   * PGDG publishes no s390x packages for any suite, so postgresql-client-13..17
+#     are unavailable from apt.postgresql.org.
+#   * Azure CLI has no s390x apt package (packages.microsoft.com 404s for s390x).
+#   * cryptography has no s390x wheel on PyPI and needs a Rust toolchain to build.
+#
+# So this leg diverges deliberately: Debian 13 (trixie) base, which ships a native
+# s390x postgresql-client-17 (one distro base == one pg major; trixie == 17). aws
+# and the crypto stack come from Debian's prebuilt s390x apt packages; only gsutil
+# (pure Python) is pulled from PyPI and reuses the apt-provided cryptography. Azure
+# CLI is omitted -- the default backup provider is s3 and gsutil covers gcs; `az`
+# is only invoked when LOGICAL_BACKUP_PROVIDER=az.
+#
+# Runtime: set PG_VERSION=17 so dump.sh finds pg_dumpall at /usr/lib/postgresql/17/bin.
+# amd64/arm64 come from the upstream release unchanged, folded in via CI.
+ARG BASE_IMAGE=debian:13
+FROM ${BASE_IMAGE}
+LABEL maintainer="Team ACID @ Zalando <team-acid@zalando.de>"
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y \
+        ca-certificates \
+        lsb-release \
+        pigz \
+        python3-pip \
+        python3-setuptools \
+        curl \
+        jq \
+        gnupg \
+        awscli \
+        python3-cryptography \
+        python3-openssl \
+        python3-crcmod \
+        postgresql-client-17 \
+    && pip3 install --no-cache-dir --break-system-packages gsutil \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dump.sh ./
+
+ENV PG_DIR=/usr/lib/postgresql
+
+ENTRYPOINT ["/dump.sh"]

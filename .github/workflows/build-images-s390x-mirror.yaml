@@ -1,0 +1,177 @@
+name: Build s390x mirror images (postgres-operator)
+
+# Builds the linux/s390x leg of the postgres-operator, logical-backup and pgbouncer
+# images with QEMU on an X64 self-hosted runner, then folds each together with the
+# upstream prebuilt legs into a multiarch manifest published under ghcr.io/dnse-tech.
+# Upstream amd64/arm64 manifests are never rebuilt -- only re-referenced via
+# `imagetools create` -- so they stay byte for byte the official release.
+#
+# Per-image notes:
+#   * operator      -- cross-compiled from the release tag source via docker/Dockerfile.s390x
+#                      (static CGO_ENABLED=0 Go, no emulation). Merges upstream amd64 + arm64.
+#   * logical-backup -- rebuilt from the release tag source on debian:13 (PGDG/Azure CLI have
+#                      no s390x); see logical-backup/Dockerfile.s390x. Merges upstream amd64 + arm64.
+#   * pgbouncer      -- compiled from pooler/ on this branch (pooler/Dockerfile is already
+#                      multiarch-clean). Upstream publishes amd64 only, at
+#                      registry.opensource.zalan.do, so the merged tag is amd64 + s390x (no arm64).
+
+on:
+  workflow_dispatch:
+    inputs:
+      operator_version:
+        description: "postgres-operator release to mirror (upstream ghcr must have amd64/arm64)"
+        required: true
+        default: "v1.15.1"
+      logical_backup_version:
+        description: "logical-backup release to mirror (upstream ghcr must have amd64/arm64)"
+        required: true
+        default: "v1.15.1"
+      pgbouncer_version:
+        description: "pgbouncer/pooler tag to mirror (amd64 from registry.opensource.zalan.do/acid)"
+        required: true
+        default: "master-32"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  TARGET_REGISTRY: ghcr.io/dnse-tech
+  UPSTREAM_GHCR: ghcr.io/zalando
+  UPSTREAM_POOLER: registry.opensource.zalan.do/acid
+
+jobs:
+  operator:
+    name: operator s390x + merge
+    runs-on: [self-hosted, X64, "os:ubuntu-24.04"]
+    steps:
+      - name: Checkout s390x build files (this branch)
+        uses: actions/checkout@v4
+        with:
+          path: build-files
+      - name: Checkout operator release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.operator_version }}
+          path: source
+      - name: Stage s390x Dockerfile into release source
+        run: cp build-files/docker/Dockerfile.s390x source/docker/Dockerfile.s390x
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: s390x
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push s390x leg
+        working-directory: source
+        env:
+          VERSION: ${{ github.event.inputs.operator_version }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/s390x \
+            --provenance=false --sbom=false \
+            --build-arg VERSION="${VERSION}" \
+            --build-arg BASE_IMAGE=alpine:3 \
+            -f docker/Dockerfile.s390x \
+            -t "${TARGET_REGISTRY}/postgres-operator:${VERSION}-s390x" \
+            --push .
+      - name: Merge multiarch (upstream amd64/arm64 + our s390x)
+        env:
+          VERSION: ${{ github.event.inputs.operator_version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${TARGET_REGISTRY}/postgres-operator:${VERSION}" \
+            "${UPSTREAM_GHCR}/postgres-operator:${VERSION}" \
+            "${TARGET_REGISTRY}/postgres-operator:${VERSION}-s390x"
+          docker buildx imagetools inspect "${TARGET_REGISTRY}/postgres-operator:${VERSION}"
+
+  logical-backup:
+    name: logical-backup s390x + merge
+    runs-on: [self-hosted, X64, "os:ubuntu-24.04"]
+    steps:
+      - name: Checkout s390x build files (this branch)
+        uses: actions/checkout@v4
+        with:
+          path: build-files
+      - name: Checkout logical-backup release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.logical_backup_version }}
+          path: source
+      - name: Stage s390x Dockerfile into release source
+        run: cp build-files/logical-backup/Dockerfile.s390x source/logical-backup/Dockerfile.s390x
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: s390x
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push s390x leg
+        working-directory: source/logical-backup
+        env:
+          VERSION: ${{ github.event.inputs.logical_backup_version }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/s390x \
+            --provenance=false --sbom=false \
+            --build-arg BASE_IMAGE=debian:13 \
+            -f Dockerfile.s390x \
+            -t "${TARGET_REGISTRY}/postgres-operator/logical-backup:${VERSION}-s390x" \
+            --push .
+      - name: Merge multiarch (upstream amd64/arm64 + our s390x)
+        env:
+          VERSION: ${{ github.event.inputs.logical_backup_version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${TARGET_REGISTRY}/postgres-operator/logical-backup:${VERSION}" \
+            "${UPSTREAM_GHCR}/postgres-operator/logical-backup:${VERSION}" \
+            "${TARGET_REGISTRY}/postgres-operator/logical-backup:${VERSION}-s390x"
+          docker buildx imagetools inspect "${TARGET_REGISTRY}/postgres-operator/logical-backup:${VERSION}"
+
+  pgbouncer:
+    name: pgbouncer s390x + merge (amd64 only upstream)
+    runs-on: [self-hosted, X64, "os:ubuntu-24.04"]
+    steps:
+      - name: Checkout (pooler source on this branch)
+        uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: s390x
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push s390x leg
+        working-directory: pooler
+        env:
+          VERSION: ${{ github.event.inputs.pgbouncer_version }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/s390x \
+            --provenance=false --sbom=false \
+            --build-arg BASE_IMAGE=alpine:3.22 \
+            -t "${TARGET_REGISTRY}/postgres-operator/pgbouncer:${VERSION}-s390x" \
+            --push .
+      - name: Merge multiarch (upstream amd64 + our s390x, no arm64)
+        env:
+          VERSION: ${{ github.event.inputs.pgbouncer_version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${TARGET_REGISTRY}/postgres-operator/pgbouncer:${VERSION}" \
+            "${UPSTREAM_POOLER}/pgbouncer:${VERSION}" \
+            "${TARGET_REGISTRY}/postgres-operator/pgbouncer:${VERSION}-s390x"
+          docker buildx imagetools inspect "${TARGET_REGISTRY}/postgres-operator/pgbouncer:${VERSION}"

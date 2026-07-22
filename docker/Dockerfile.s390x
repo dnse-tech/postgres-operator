@@ -1,0 +1,37 @@
+# s390x leg of the postgres-operator image, built from v1.15.1 source.
+#
+# The v1.15.1 release Dockerfile pins the builder to `golang:1.25-alpine` without
+# `--platform=$BUILDPLATFORM` and runs a plain `go build`, so building linux/s390x
+# from it would emulate the whole Go compile under QEMU. The operator is a static
+# CGO_ENABLED=0 binary, so this variant cross-compiles it instead (BUILDPLATFORM
+# builder + GOOS/GOARCH) for a functionally identical binary with no emulation.
+# Only the s390x leg is built here; amd64/arm64 come from the upstream release
+# unchanged and are folded in via `imagetools create` in CI.
+ARG BASE_IMAGE=alpine:3
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+ARG VERSION=latest
+ARG TARGETOS
+ARG TARGETARCH
+
+COPY  . /go/src/github.com/zalando/postgres-operator
+WORKDIR /go/src/github.com/zalando/postgres-operator
+
+RUN GO111MODULE=on go mod vendor \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o build/postgres-operator -v -ldflags "-X=main.version=${VERSION}" cmd/main.go
+
+FROM ${BASE_IMAGE}
+LABEL maintainer="Team ACID @ Zalando <team-acid@zalando.de>"
+LABEL org.opencontainers.image.source="https://github.com/zalando/postgres-operator"
+
+# We need root certificates to deal with teams api over https
+RUN apk -U upgrade --no-cache \
+    && apk add --no-cache curl ca-certificates
+
+COPY --from=builder /go/src/github.com/zalando/postgres-operator/build/* /
+
+RUN addgroup -g 1000 pgo
+RUN adduser -D -u 1000 -G pgo -g 'Postgres Operator' pgo
+
+USER 1000:1000
+
+ENTRYPOINT ["/postgres-operator"]
